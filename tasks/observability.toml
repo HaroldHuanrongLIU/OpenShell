@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local trace backend for validating gateway OTLP export
+
+["observability:k8s:setup"]
+description = "Install Jaeger (OTLP ingest + query UI) in the local k3s cluster (one-time setup)"
+run = "tasks/scripts/observability-k8s-setup.sh"
+
+["observability:k8s:teardown"]
+description = "Remove the trace backend from the local k3s cluster"
+run = "tasks/scripts/observability-k8s-teardown.sh"
+
+["observability:port-forward"]
+description = "Forward the Jaeger OTLP ingest (4317) and query UI (16686) to localhost"
+run = "tasks/scripts/observability-port-forward.sh"

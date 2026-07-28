@@ -46,7 +46,18 @@ impl TracingLogBus {
     }
 
     /// Install a tracing subscriber that logs to stdout and publishes events into this bus.
-    pub fn install_subscriber(&self, env_filter: EnvFilter) {
+    ///
+    /// When `otlp_provider` is supplied, spans are additionally exported over
+    /// OTLP. The layer sits behind the same `EnvFilter` as the other layers,
+    /// so the configured log level gates exported spans too, and the
+    /// per-request span created by `tower_http`'s `TraceLayer` in
+    /// [`crate::multiplex`] becomes the root span of each exported trace
+    /// without any handler changes.
+    pub fn install_subscriber(
+        &self,
+        env_filter: EnvFilter,
+        otlp_provider: Option<&opentelemetry_sdk::trace::SdkTracerProvider>,
+    ) {
         let layer = SandboxLogLayer {
             bus: self.clone(),
             default_tail: Self::DEFAULT_TAIL,
@@ -56,6 +67,7 @@ impl TracingLogBus {
             .with(env_filter)
             .with(tracing_subscriber::fmt::layer())
             .with(layer)
+            .with(otlp_provider.map(crate::otlp::layer))
             .init();
     }
 

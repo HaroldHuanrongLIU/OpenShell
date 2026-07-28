@@ -10,7 +10,7 @@ use openshell_core::ComputeDriverKind;
 use openshell_core::config::DEFAULT_SERVER_PORT;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::certgen;
@@ -439,10 +439,20 @@ fn prepare_server_config(args: &mut RunArgs, matches: &ArgMatches) -> Result<Ser
 async fn run_from_args(mut args: RunArgs, matches: ArgMatches) -> Result<()> {
     let prepared = prepare_server_config(&mut args, &matches)?;
 
+    // A broken exporter degrades to no traces, never to a failed start. The
+    // error is reported below, once the subscriber exists to carry it.
+    let (otlp_provider, otlp_error) = crate::otlp::provider_for(
+        prepared
+            .config_file
+            .as_ref()
+            .and_then(|f| f.openshell.gateway.otlp.as_ref()),
+    );
+
     let tracing_log_bus = TracingLogBus::new();
     tracing_log_bus.install_subscriber(
         EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level)),
+        otlp_provider.as_ref(),
     );
 
     let has_client_ca = prepared
@@ -468,6 +478,18 @@ async fn run_from_args(mut args: RunArgs, matches: ArgMatches) -> Result<()> {
     if has_oidc {
         info!("OIDC authentication enabled");
     }
+    if let Some(err) = &otlp_error {
+        error!(
+            error = %err,
+            "OTLP exporting is configured but could not be started; continuing without it"
+        );
+    } else if let Some(otlp) = prepared
+        .config_file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.otlp.as_ref())
+    {
+        info!(endpoint = %otlp.endpoint, "OTLP exporting enabled");
+    }
     if prepared.config.auth.allow_unauthenticated_users {
         warn!(
             "Unauthenticated user access enabled — only use this for trusted local development or a fully trusted fronting proxy"
@@ -487,9 +509,17 @@ async fn run_from_args(mut args: RunArgs, matches: ArgMatches) -> Result<()> {
 
     info!(bind = %prepared.config.bind_address, "Starting OpenShell server");
 
-    Box::pin(run_server(prepared, tracing_log_bus))
-        .await
-        .into_diagnostic()
+    let result = Box::pin(run_server(prepared, tracing_log_bus)).await;
+
+    // Drain the batch span processor before the process exits, so spans from
+    // the final requests are not lost on SIGTERM.
+    if let Some(provider) = &otlp_provider
+        && let Err(err) = provider.shutdown()
+    {
+        warn!(error = %err, "OTLP tracer provider shutdown failed");
+    }
+
+    result.into_diagnostic()
 }
 
 fn parse_compute_driver(value: &str) -> std::result::Result<String, String> {

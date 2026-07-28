@@ -67,27 +67,63 @@ fn make_request_span<B>(req: &Request<B>) -> Span {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-");
 
+    // `otel.name` and `otel.kind` are consumed by `tracing-opentelemetry` to
+    // set the exported span's name and kind; they are not emitted as
+    // attributes. See [`otel_span_name`] for why the name cannot simply be
+    // the callsite name.
+    let otel_name = otel_span_name(req.method(), path);
+
     if matches!(path, "/health" | "/healthz" | "/readyz") {
         tracing::debug_span!(
             "request",
             method = %req.method(),
             path,
             request_id,
+            otel.name = %otel_name,
+            otel.kind = "server",
+            otel.status_code = tracing::field::Empty,
+            http.response.status_code = tracing::field::Empty,
         )
     } else {
-        tracing::info_span!(
+        let span = tracing::info_span!(
             "request",
             method = %req.method(),
             path,
             request_id,
-        )
+            otel.name = %otel_name,
+            otel.kind = "server",
+            otel.status_code = tracing::field::Empty,
+            http.response.status_code = tracing::field::Empty,
+            rpc.system = tracing::field::Empty,
+            rpc.service = tracing::field::Empty,
+            rpc.method = tracing::field::Empty,
+        );
+        // RPC-aware backends build service maps from these; without them a
+        // gRPC call is just an HTTP span.
+        if let Some((service, method)) = grpc_service_method(path) {
+            span.record("rpc.system", "grpc");
+            span.record("rpc.service", service);
+            span.record("rpc.method", method);
+        }
+        span
     }
 }
 
-/// Log response status and latency within the request span.
-fn log_response<B>(res: &Response<B>, latency: Duration, _span: &Span) {
+/// Log response status and latency, and record the outcome on the request span.
+///
+/// Only 5xx marks the span as an error: per `OTel` semantic conventions a 4xx on
+/// a server span is the caller's fault, not a fault of this service. gRPC
+/// carries its own status, which for streaming responses is only known once
+/// trailers arrive and so is not visible here.
+fn log_response<B>(res: &Response<B>, latency: Duration, span: &Span) {
+    let status = res.status();
+    let grpc_status = grpc_status_from_response(res);
+    span.record("http.response.status_code", status.as_u16());
+    if status.is_server_error() || grpc_status != "0" {
+        crate::otlp::record_error(span);
+    }
     tracing::info!(
-        status = res.status().as_u16(),
+        status = status.as_u16(),
         latency_ms = latency.as_millis(),
         "response"
     );
@@ -992,6 +1028,33 @@ fn grpc_method_from_path(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
+/// Name for the exported `OpenTelemetry` span, per the `OTel` semantic
+/// conventions: `$service/$method` for RPCs, `{method} {path}` for plain HTTP.
+///
+/// The `tracing` callsite name is the constant `"request"` because `tracing`
+/// requires `'static` span names, so the per-request name is carried in the
+/// `otel.name` field instead.
+fn otel_span_name(method: &http::Method, path: &str) -> String {
+    grpc_service_method(path).map_or_else(
+        || format!("{method} {path}"),
+        |(service, rpc_method)| format!("{service}/{rpc_method}"),
+    )
+}
+
+/// Split a gRPC path into its service and method.
+///
+/// A gRPC path is exactly "/package.Service/Method". Anything else — a health
+/// check, /metrics, a sandbox service URL — is plain HTTP.
+fn grpc_service_method(path: &str) -> Option<(&str, &str)> {
+    let mut segments = path.strip_prefix('/')?.split('/');
+    let service = segments.next()?;
+    let method = segments.next()?;
+    if segments.next().is_some() || !service.contains('.') || method.is_empty() {
+        return None;
+    }
+    Some((service, method))
+}
+
 fn grpc_status_from_response<B>(res: &Response<B>) -> String {
     res.headers()
         .get("grpc-status")
@@ -1713,7 +1776,6 @@ mod tests {
     #[test]
     fn request_id_appears_in_trace_span() {
         use tracing_subscriber::fmt::format::FmtSpan;
-        use tracing_subscriber::layer::SubscriberExt;
 
         let log_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let writer = TraceBuf(log_buf.clone());
@@ -1723,12 +1785,12 @@ mod tests {
             .with_ansi(false)
             .with_span_events(FmtSpan::CLOSE);
 
-        let subscriber = tracing_subscriber::registry().with(fmt_layer);
-        tracing::subscriber::with_default(subscriber, || {
-            // Other parallel tests may register this callsite while no subscriber
-            // is active. Refresh the process-wide cache after installing this
-            // thread-local subscriber so the span cannot remain disabled.
-            tracing::callsite::rebuild_interest_cache();
+        let subscriber = {
+            use tracing_subscriber::layer::SubscriberExt as _;
+            tracing_subscriber::registry().with(fmt_layer)
+        };
+        {
+            let _traced = crate::otlp::test_collector::install_scoped(subscriber);
 
             let req = Request::builder()
                 .uri("/test-path")
@@ -1738,13 +1800,214 @@ mod tests {
             let span = make_request_span(&req);
             drop(span.enter());
             drop(span);
-        });
+        }
 
         let output = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
         assert!(
             output.contains("trace-test-id-12345"),
             "trace output should contain the request_id recorded in the span, got: {output}"
         );
+    }
+
+    /// The `TraceLayer` span is the root of every exported trace, so no gRPC
+    /// handler needs `#[instrument]`. The request ID carries into it so a
+    /// trace can be correlated with the gateway's logs.
+    #[tokio::test]
+    async fn request_span_exports_over_otlp_with_request_id() {
+        use crate::otlp::test_collector;
+
+        let traced = test_collector::install_traced();
+        let req = Request::builder()
+            .uri("/openshell.v1.OpenShell/CreateSandbox")
+            .header("x-request-id", "otlp-req-id-9876")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let span = make_request_span(&req);
+        drop(span.enter());
+        drop(span);
+
+        let spans = traced.finished_spans();
+        let span = spans
+            .iter()
+            .find(|s| s.name == "openshell.v1.OpenShell/CreateSandbox")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the per-request span is recorded under its RPC name, got {:?}",
+                    spans.iter().map(|s| &s.name).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            test_collector::attribute(span, "request_id").as_deref(),
+            Some("otlp-req-id-9876"),
+        );
+        assert_eq!(
+            test_collector::attribute(span, "path").as_deref(),
+            Some("/openshell.v1.OpenShell/CreateSandbox"),
+        );
+        assert_eq!(
+            span.span_kind,
+            opentelemetry::trace::SpanKind::Server,
+            "trace UIs lay this out as a served call, not an internal operation"
+        );
+        assert_eq!(
+            span.parent_span_id,
+            opentelemetry::trace::SpanId::INVALID,
+            "the request span is a trace root"
+        );
+        assert_eq!(
+            test_collector::attribute(span, "rpc.system").as_deref(),
+            Some("grpc"),
+        );
+        assert_eq!(
+            test_collector::attribute(span, "rpc.service").as_deref(),
+            Some("openshell.v1.OpenShell"),
+        );
+        assert_eq!(
+            test_collector::attribute(span, "rpc.method").as_deref(),
+            Some("CreateSandbox"),
+        );
+    }
+
+    /// A failed request must be distinguishable from a successful one in a
+    /// trace UI, which keys off span status rather than a logged field.
+    #[tokio::test]
+    async fn request_spans_record_the_response_outcome() {
+        use crate::otlp::test_collector;
+
+        let traced = test_collector::install_traced();
+        for (path, status) in [
+            ("/openshell.v1.OpenShell/CreateSandbox", 500),
+            ("/openshell.v1.OpenShell/ListSandboxes", 200),
+        ] {
+            let req = Request::builder()
+                .uri(path)
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let span = make_request_span(&req);
+            let res = Response::builder()
+                .status(status)
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let entered = span.enter();
+            log_response(&res, Duration::from_millis(3), &span);
+            drop(entered);
+            drop(span);
+        }
+
+        let spans = traced.finished_spans();
+        let failed = spans
+            .iter()
+            .find(|s| s.name == "openshell.v1.OpenShell/CreateSandbox")
+            .expect("failed request span recorded");
+        let succeeded = spans
+            .iter()
+            .find(|s| s.name == "openshell.v1.OpenShell/ListSandboxes")
+            .expect("successful request span recorded");
+
+        assert_eq!(
+            test_collector::attribute(failed, "http.response.status_code").as_deref(),
+            Some("500"),
+            "the response status is an attribute, not only a log field"
+        );
+        assert!(
+            matches!(failed.status, opentelemetry::trace::Status::Error { .. }),
+            "the span carries error status so trace UIs flag it, got {:?}",
+            failed.status
+        );
+        assert!(
+            !matches!(succeeded.status, opentelemetry::trace::Status::Error { .. }),
+            "got {:?}",
+            succeeded.status
+        );
+    }
+
+    /// Every inbound entrypoint gets its own root span, named for itself.
+    #[tokio::test]
+    async fn each_entrypoint_gets_its_own_root_span() {
+        use crate::otlp::test_collector;
+
+        let paths = [
+            "/openshell.v1.OpenShell/CreateSandbox",
+            "/openshell.v1.OpenShell/ListSandboxes",
+            "/openshell.v1.OpenShell/DeleteSandbox",
+            "/openshell.inference.v1.Inference/GetInferenceBundle",
+            "/metrics",
+        ];
+
+        let traced = test_collector::install_traced();
+        for path in paths {
+            let req = Request::builder()
+                .uri(path)
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let span = make_request_span(&req);
+            drop(span.enter());
+            drop(span);
+        }
+
+        let names: std::collections::BTreeSet<String> = traced
+            .finished_spans()
+            .iter()
+            .map(|s| s.name.to_string())
+            .collect();
+
+        let expected = [
+            "GET /metrics",
+            "openshell.inference.v1.Inference/GetInferenceBundle",
+            "openshell.v1.OpenShell/CreateSandbox",
+            "openshell.v1.OpenShell/DeleteSandbox",
+            "openshell.v1.OpenShell/ListSandboxes",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<std::collections::BTreeSet<_>>();
+
+        assert!(
+            expected.is_subset(&names),
+            "each entrypoint exports under its own name, got {names:?}"
+        );
+        assert!(
+            !names.contains("request"),
+            "no entrypoint falls back to the generic callsite name, got {names:?}"
+        );
+    }
+
+    /// gRPC spans are named for the RPC, per the OpenTelemetry RPC semantic
+    /// conventions (`$service/$method`).
+    #[test]
+    fn grpc_request_spans_are_named_for_the_rpc() {
+        assert_eq!(
+            otel_span_name(&http::Method::POST, "/openshell.v1.OpenShell/CreateSandbox"),
+            "openshell.v1.OpenShell/CreateSandbox"
+        );
+        assert_eq!(
+            otel_span_name(
+                &http::Method::POST,
+                "/openshell.inference.v1.Inference/GetInferenceBundle"
+            ),
+            "openshell.inference.v1.Inference/GetInferenceBundle"
+        );
+    }
+
+    /// Non-RPC paths follow the HTTP conventions instead: `{method} {path}`.
+    #[test]
+    fn http_request_spans_are_named_method_and_path() {
+        assert_eq!(
+            otel_span_name(&http::Method::GET, "/healthz"),
+            "GET /healthz"
+        );
+        assert_eq!(
+            otel_span_name(&http::Method::GET, "/metrics"),
+            "GET /metrics"
+        );
+    }
+
+    /// A path with no service segment must not produce a span named after a
+    /// stray slash or an empty string.
+    #[test]
+    fn bare_paths_fall_back_to_the_http_shape() {
+        assert_eq!(otel_span_name(&http::Method::GET, "/"), "GET /");
+        assert_eq!(otel_span_name(&http::Method::POST, "/Foo"), "POST /Foo");
     }
 
     #[test]

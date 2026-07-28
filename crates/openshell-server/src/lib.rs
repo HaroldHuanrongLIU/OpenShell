@@ -34,6 +34,7 @@ mod http;
 mod inference;
 mod middleware;
 mod multiplex;
+pub mod otlp;
 mod persistence;
 pub(crate) mod policy_store;
 mod provider_profile_sources;
@@ -69,6 +70,10 @@ use tracing::{debug, error, info, warn};
 
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Serializes tests that assert on captured spans, which share one exporter.
+#[cfg(test)]
+pub(crate) static TEST_TRACING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 use compute::ComputeRuntime;
 pub use grpc::OpenShellService;

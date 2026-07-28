@@ -1000,6 +1000,16 @@ pub fn spawn_refresh_worker(state: std::sync::Arc<crate::ServerState>, interval:
     });
 }
 
+#[tracing::instrument(
+    name = "refresh",
+    skip_all,
+    err,
+    fields(
+        otel.name = "refresh.provider_credentials",
+        watched_count = tracing::field::Empty,
+        due_count = tracing::field::Empty,
+    )
+)]
 async fn run_refresh_worker_tick(store: &Store) -> Result<(), Status> {
     let now_ms = current_time_ms();
     let states = list_all_refresh_states(store).await?;
@@ -1012,6 +1022,9 @@ async fn run_refresh_worker_tick(store: &Store) -> Result<(), Status> {
         .iter()
         .filter(|state| state.status == "rotation_requested")
         .count();
+    let span = tracing::Span::current();
+    span.record("watched_count", watched_count);
+    span.record("due_count", due_count);
     info!(
         watched_count,
         due_count, rotation_requested_count, "provider credential refresh worker sweep"
@@ -1506,6 +1519,43 @@ mod tests {
             !stored_provider
                 .credentials
                 .contains_key("MS_GRAPH_ACCESS_TOKEN")
+        );
+    }
+
+    /// The worker ticks on a timer with no inbound request, so without a span
+    /// of its own its store reads export as anonymous single-span traces.
+    #[tokio::test]
+    async fn refresh_worker_ticks_export_one_trace_rooted_at_the_tick() {
+        use crate::otlp::test_collector;
+
+        let store = test_store().await;
+
+        let traced = test_collector::install_traced();
+        run_refresh_worker_tick(&store).await.unwrap();
+
+        let spans = traced.finished_spans();
+        let root = spans
+            .iter()
+            .find(|s| s.name == "refresh.provider_credentials")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the tick records a span of its own, got {:?}",
+                    spans.iter().map(|s| &s.name).collect::<Vec<_>>()
+                )
+            });
+
+        assert_eq!(
+            root.parent_span_id,
+            opentelemetry::trace::SpanId::INVALID,
+            "a timer-driven tick has no caller, so it roots its own trace"
+        );
+
+        assert!(
+            spans.iter().any(|s| {
+                s.name.starts_with("store.")
+                    && s.span_context.trace_id() == root.span_context.trace_id()
+            }),
+            "the tick's store reads join its trace rather than orphaning"
         );
     }
 
